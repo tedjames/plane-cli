@@ -30,7 +30,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def not_found(program):
-    fix = "winget install Cloudflare.cloudflared, then open a new terminal" if WINDOWS else "brew install cloudflared"
+    fix = "winget install --id Cloudflare.cloudflared -e --source winget, then open a new terminal" if WINDOWS else "brew install cloudflared"
     return f"{program} is not installed" + (f". Run: {fix}" if program == "cloudflared" else "")
 
 
