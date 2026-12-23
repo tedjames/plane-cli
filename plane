@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""plane: use a self-hosted Plane behind Cloudflare Access from the terminal, as yourself. macOS; needs cloudflared.
+
+  plane setup                                   save your Plane address, sign in, save your own API key in the Keychain
+  plane login                                   renew the Cloudflare login when it expires
+  plane whoami                                  check both logins
+  plane projects                                list projects
+  plane states PROJECT                          list a project's columns
+  plane cards PROJECT [--state NAME]            list cards
+  plane add PROJECT TITLE [--state NAME] [--description TEXT] [--priority LEVEL]
+  plane api GET|POST|PATCH PATH [JSON]          any other call; {ws} in PATH becomes the workspace
+  plane logout                                  delete the saved API key from this Mac
+
+PROJECT is a project's name or its short code. Every request carries your Cloudflare login and your own Plane key.
+API reference: https://developers.plane.so/api-reference/introduction
+"""
+import argparse, getpass, html, json, os, re, subprocess, sys
+import urllib.error, urllib.parse, urllib.request
+from pathlib import Path
+
+CONFIG = Path(os.environ.get("PLANE_CONFIG", Path.home() / ".config/plane-local/config.json"))
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Cloudflare answers a missing login with a redirect. Never follow one: the key would go along with it."""
+    def redirect_request(self, *args):
+        return None
+
+
+def out(cmd):
+    try:
+        done = subprocess.run(cmd, capture_output=True, text=True)
+    except FileNotFoundError:
+        sys.exit(f"{cmd[0]} is not installed (cloudflared: brew install cloudflared).")
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def saved(name):
+    try:
+        return json.loads(CONFIG.read_text())[name]
+    except (OSError, ValueError, KeyError):
+        sys.exit("Plane is not set up on this Mac. Run: plane setup")
+
+
+def base_url():
+    return saved("url")
+
+
+def workspace():
+    return saved("workspace")
+
+
+def keychain():
+    return ["-a", getpass.getuser(), "-s", "plane-api-key " + base_url()]
+
+
+def cloudflare_token():
+    token = out(["cloudflared", "access", "token", "--app=" + base_url()])
+    if not re.fullmatch(r"[\w-]+\.[\w-]+\.[\w-]+", token):
+        sys.exit("No Cloudflare login on this Mac, or it has expired. Run: plane login")
+    return token
+
+
+def api_key():
+    key = out(["security", "find-generic-password", *keychain(), "-w"])
+    return key or sys.exit("No Plane API key saved on this Mac. Run: plane setup")
+
+
+def call(method, path, body=None):
+    request = urllib.request.Request(base_url() + path, method=method, headers={
+        "cf-access-token": cloudflare_token(), "X-API-Key": api_key(),
+        "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "plane-local/1"})
+    data = None if body is None else json.dumps(body).encode()
+    try:
+        with urllib.request.build_opener(NoRedirect).open(request, data, timeout=30) as response:
+            text = response.read().decode()
+    except urllib.error.HTTPError as error:
+        if error.code in (301, 302, 303, 307, 308):
+            sys.exit("Cloudflare wants a new login. Run: plane login")
+        if error.code == 401:
+            sys.exit("Plane refused the API key. Make a new one in Plane, then run: plane setup")
+        sys.exit(f"Plane answered {error.code} to {method} {path}: {error.read().decode(errors='replace')[:400]}")
+    except urllib.error.URLError as error:
+        sys.exit(f"Cannot reach {base_url()}: {error.reason}")
+    try:
+        return json.loads(text) if text else None
+    except ValueError:
+        sys.exit(f"{method} {path} did not return JSON. Check the path.")
+
+
+def every(path):
+    """All pages of a list."""
+    rows, cursor = [], None
+    while True:
+        page = call("GET", path + "?" + urllib.parse.urlencode({"per_page": 100, **({"cursor": cursor} if cursor else {})}))
+        if isinstance(page, list):
+            return page
+        rows += page["results"]
+        cursor = page.get("next_cursor")
+        if not page.get("next_page_results") or not cursor:
+            return rows
+
+
+def pick(kind, rows, wanted, *fields):
+    """The one row whose name matches exactly, ignoring case. Never guesses."""
+    found = [r for r in rows if wanted.casefold() in (str(r.get(f, "")).casefold() for f in fields)]
+    if len(found) != 1:
+        names = ", ".join(sorted(r["name"] for r in rows)) or "none"
+        sys.exit(f"{len(found)} {kind}s are called '{wanted}'. There are: {names}")
+    return found[0]
+
+
+def project(name):
+    base = f"/api/v1/workspaces/{workspace()}/projects/"
+    row = pick("project", every(base), name, "name", "identifier")
+    return row, f"{base}{row['id']}/"
+
+
+def login():
+    # stdout is dropped as well as --quiet, so the login token never lands on screen
+    subprocess.run(["cloudflared", "access", "login", "--quiet", base_url()], stdout=subprocess.DEVNULL, check=True)
+    cloudflare_token()
+
+
+def setup():
+    url = input("1. Plane address, such as https://plane.example.com: ").strip().rstrip("/")
+    if not re.fullmatch(r"https://[\w.-]+(:\d+)?", url):
+        sys.exit("The address must start with https:// and have nothing after the host name.")
+    slug = input(f"2. Workspace, the word after {url}/ when Plane is open in your browser: ").strip().strip("/")
+    if not re.fullmatch(r"[\w-]+", slug):
+        sys.exit("That does not look like a workspace name.")
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG.write_text(json.dumps({"url": url, "workspace": slug}) + "\n")
+    print("3. Cloudflare: a browser opens. Sign in there.")
+    login()
+    print("4. API key: in Plane, Profile Settings > Personal Access Tokens. Paste it below; nothing shows as you type.")
+    subprocess.run(["security", "add-generic-password", "-U", *keychain(), "-w"], check=True)
+    whoami()
+
+
+def whoami():
+    me = call("GET", "/api/v1/users/me/")
+    print(f"Signed in to Plane as {me.get('display_name') or me.get('email')}, workspace {workspace()}.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, usage="plane COMMAND ...")
+    sub = parser.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
+    for name in ("setup", "login", "whoami", "projects", "logout"):
+        sub.add_parser(name)
+    sub.add_parser("states").add_argument("project")
+    cards = sub.add_parser("cards"); cards.add_argument("project"); cards.add_argument("--state")
+    add = sub.add_parser("add"); add.add_argument("project"); add.add_argument("title")
+    add.add_argument("--state", default="Backlog"); add.add_argument("--description")
+    add.add_argument("--priority", choices=["urgent", "high", "medium", "low", "none"])
+    api = sub.add_parser("api"); api.add_argument("method", choices=["GET", "POST", "PATCH"])
+    api.add_argument("path"); api.add_argument("json", nargs="?", type=json.loads)
+    a = parser.parse_args()
+
+    if a.cmd == "setup": setup()
+    elif a.cmd == "login": login(); print("Cloudflare login renewed.")
+    elif a.cmd == "whoami": whoami()
+    elif a.cmd == "logout":
+        subprocess.run(["security", "delete-generic-password", *keychain()], check=True, stdout=subprocess.DEVNULL)
+        print("Key deleted from this Mac. Revoke it in Plane too: Profile Settings > Personal Access Tokens.")
+    elif a.cmd == "projects":
+        for p in every(f"/api/v1/workspaces/{workspace()}/projects/"): print(f"{p['identifier']:<12} {p['name']}")
+    elif a.cmd == "states":
+        for s in every(project(a.project)[1] + "states/"): print(f"{s['name']:<20} {s.get('group', '')}")
+    elif a.cmd == "cards":
+        p, base = project(a.project)
+        states = every(base + "states/")
+        names = {s["id"]: s["name"] for s in states}
+        only = pick("state", states, a.state, "name")["id"] if a.state else None
+        for c in every(base + "work-items/"):
+            state = c["state"]["id"] if isinstance(c["state"], dict) else c["state"]
+            if only in (None, state): print(f"{p['identifier']}-{c['sequence_id']:<6} {names.get(state, '?'):<16} {c['name']}")
+    elif a.cmd == "add":
+        p, base = project(a.project)
+        state = pick("state", every(base + "states/"), a.state, "name")
+        body = {"name": a.title, "state": state["id"]}
+        if a.description: body["description_html"] = f"<p>{html.escape(a.description)}</p>"
+        if a.priority: body["priority"] = a.priority
+        card = call("POST", base + "work-items/", body)
+        print(f"Created {p['identifier']}-{card['sequence_id']} in {p['name']} > {state['name']}: {card['name']}")
+        print(f"{base_url()}/{workspace()}/browse/{p['identifier']}-{card['sequence_id']}/")
+    elif a.cmd == "api":
+        if not a.path.startswith("/api/"): sys.exit("PATH must start with /api/")
+        print(json.dumps(call(a.method, a.path.replace("{ws}", workspace()) if "{ws}" in a.path else a.path, a.json), indent=2))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit(f"{error.cmd[0]} failed; see its message above.")
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("Stopped.")
