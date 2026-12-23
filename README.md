@@ -49,12 +49,12 @@ Then see [what setup asks for](#what-setup-asks-for).
 
 Use PowerShell for every step.
 
-**1. Install what it needs**, then close PowerShell and open it again.
+**1. Install what it needs.** Skip any you already have. Windows may ask for administrator approval. Then close PowerShell and open it again.
 
 ```powershell
-winget install --id Cloudflare.cloudflared
-winget install --id Python.Python.3.13
-winget install --id Git.Git
+winget install --id Cloudflare.cloudflared -e --source winget
+winget install --id Python.Python.3.13 -e --source winget
+winget install --id Git.Git -e --source winget
 ```
 
 **2. Download the tool.**
