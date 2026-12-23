@@ -1,4 +1,4 @@
-# plane
+# plane-cli
 
 A small command-line tool for a self-hosted [Plane](https://plane.so) that sits behind [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/). It calls [Plane's REST API](https://developers.plane.so/api-reference/introduction) as you, with your own API key. One Python file, no Python packages.
 
