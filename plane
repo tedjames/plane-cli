@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""plane: use a self-hosted Plane behind Cloudflare Access from the terminal, as yourself. macOS; needs cloudflared.
+"""plane: use a self-hosted Plane behind Cloudflare Access from the terminal, as yourself. macOS and Windows; needs cloudflared.
 
-  plane setup                                   save your Plane address, sign in, save your own API key in the Keychain
+  plane setup                                   save your Plane address, sign in, save your own API key
   plane login                                   renew the Cloudflare login when it expires
   plane whoami                                  check both logins
   plane projects                                list projects
@@ -9,15 +9,17 @@
   plane cards PROJECT [--state NAME]            list cards
   plane add PROJECT TITLE [--state NAME] [--description TEXT] [--priority LEVEL]
   plane api GET|POST|PATCH PATH [JSON]          any other call; {ws} in PATH becomes the workspace
-  plane logout                                  delete the saved API key from this Mac
+  plane logout                                  delete the saved API key from this computer
 
 PROJECT is a project's name or its short code. Every request carries your Cloudflare login and your own Plane key.
 API reference: https://developers.plane.so/api-reference/introduction
 """
-import argparse, getpass, html, json, os, re, subprocess, sys
+import argparse, ctypes, getpass, html, json, os, re, subprocess, sys
 import urllib.error, urllib.parse, urllib.request
+from ctypes import wintypes
 from pathlib import Path
 
+WINDOWS = sys.platform == "win32"
 CONFIG = Path(os.environ.get("PLANE_CONFIG", Path.home() / ".config/plane-local/config.json"))
 
 
@@ -27,11 +29,16 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def not_found(program):
+    fix = "winget install --id Cloudflare.cloudflared -e --source winget, then open a new terminal" if WINDOWS else "brew install cloudflared"
+    return f"{program} is not installed" + (f". Run: {fix}" if program == "cloudflared" else "")
+
+
 def out(cmd):
     try:
         done = subprocess.run(cmd, capture_output=True, text=True)
     except FileNotFoundError:
-        sys.exit(f"{cmd[0]} is not installed (cloudflared: brew install cloudflared).")
+        sys.exit(not_found(cmd[0]))
     return done.stdout.strip() if done.returncode == 0 else ""
 
 
@@ -39,7 +46,7 @@ def saved(name):
     try:
         return json.loads(CONFIG.read_text())[name]
     except (OSError, ValueError, KeyError):
-        sys.exit("Plane is not set up on this Mac. Run: plane setup")
+        sys.exit("Plane is not set up on this computer. Run: plane setup")
 
 
 def base_url():
@@ -50,20 +57,77 @@ def workspace():
     return saved("workspace")
 
 
+def key_name():
+    return "plane-api-key " + base_url()
+
+
 def keychain():
-    return ["-a", getpass.getuser(), "-s", "plane-api-key " + base_url()]
+    return ["-a", getpass.getuser(), "-s", key_name()]
+
+
+class Credential(ctypes.Structure):
+    """CREDENTIALW, for Windows Credential Manager."""
+    _fields_ = [("Flags", wintypes.DWORD), ("Type", wintypes.DWORD), ("TargetName", wintypes.LPWSTR),
+                ("Comment", wintypes.LPWSTR), ("LastWritten", wintypes.FILETIME), ("BlobSize", wintypes.DWORD),
+                ("Blob", ctypes.c_void_p), ("Persist", wintypes.DWORD), ("AttributeCount", wintypes.DWORD),
+                ("Attributes", ctypes.c_void_p), ("TargetAlias", wintypes.LPWSTR), ("UserName", wintypes.LPWSTR)]
+
+
+GENERIC, THIS_COMPUTER = 1, 2  # CRED_TYPE_GENERIC, CRED_PERSIST_LOCAL_MACHINE
+
+
+def credential_manager():
+    api = ctypes.WinDLL("advapi32", use_last_error=True)
+    api.CredWriteW.argtypes = [ctypes.POINTER(Credential), wintypes.DWORD]
+    api.CredReadW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.POINTER(Credential))]
+    api.CredDeleteW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD]
+    api.CredFree.argtypes, api.CredFree.restype = [ctypes.c_void_p], None
+    return api
+
+
+def save_key():
+    if not WINDOWS:  # security asks for the key itself, so it never appears in a command line
+        subprocess.run(["security", "add-generic-password", "-U", *keychain(), "-w"], check=True)
+        return
+    key = getpass.getpass("   Token: ").strip()
+    if not re.fullmatch(r"[!-~]+", key):
+        sys.exit("That does not look like a token. Paste with a right click if Ctrl+V does not work.")
+    blob = key.encode("utf-16-le")
+    buffer = ctypes.create_string_buffer(blob, len(blob))
+    entry = Credential(Type=GENERIC, TargetName=key_name(), UserName=getpass.getuser(), BlobSize=len(blob),
+                       Blob=ctypes.cast(buffer, ctypes.c_void_p), Persist=THIS_COMPUTER)
+    if not credential_manager().CredWriteW(ctypes.byref(entry), 0):
+        sys.exit(f"Windows could not save the key: {ctypes.WinError(ctypes.get_last_error())}")
+
+
+def read_key():
+    if not WINDOWS:
+        return out(["security", "find-generic-password", *keychain(), "-w"])
+    api, entry = credential_manager(), ctypes.POINTER(Credential)()
+    if not api.CredReadW(key_name(), GENERIC, 0, ctypes.byref(entry)):
+        return ""
+    try:
+        return ctypes.string_at(entry.contents.Blob, entry.contents.BlobSize).decode("utf-16-le")
+    finally:
+        api.CredFree(entry)
+
+
+def delete_key():
+    if not WINDOWS:
+        subprocess.run(["security", "delete-generic-password", *keychain()], check=True, stdout=subprocess.DEVNULL)
+    elif not credential_manager().CredDeleteW(key_name(), GENERIC, 0):
+        sys.exit("No Plane API key is saved on this computer.")
 
 
 def cloudflare_token():
     token = out(["cloudflared", "access", "token", "--app=" + base_url()])
     if not re.fullmatch(r"[\w-]+\.[\w-]+\.[\w-]+", token):
-        sys.exit("No Cloudflare login on this Mac, or it has expired. Run: plane login")
+        sys.exit("No Cloudflare login on this computer, or it has expired. Run: plane login")
     return token
 
 
 def api_key():
-    key = out(["security", "find-generic-password", *keychain(), "-w"])
-    return key or sys.exit("No Plane API key saved on this Mac. Run: plane setup")
+    return read_key() or sys.exit("No Plane API key saved on this computer. Run: plane setup")
 
 
 def call(method, path, body=None):
@@ -118,7 +182,10 @@ def project(name):
 
 def login():
     # stdout is dropped as well as --quiet, so the login token never lands on screen
-    subprocess.run(["cloudflared", "access", "login", "--quiet", base_url()], stdout=subprocess.DEVNULL, check=True)
+    try:
+        subprocess.run(["cloudflared", "access", "login", "--quiet", base_url()], stdout=subprocess.DEVNULL, check=True)
+    except FileNotFoundError:
+        sys.exit(not_found("cloudflared"))
     cloudflare_token()
 
 
@@ -134,7 +201,7 @@ def setup():
     print("3. Cloudflare: a browser opens. Sign in there.")
     login()
     print("4. API key: in Plane, Profile Settings > Personal Access Tokens. Paste it below; nothing shows as you type.")
-    subprocess.run(["security", "add-generic-password", "-U", *keychain(), "-w"], check=True)
+    save_key()
     whoami()
 
 
@@ -161,8 +228,8 @@ def main():
     elif a.cmd == "login": login(); print("Cloudflare login renewed.")
     elif a.cmd == "whoami": whoami()
     elif a.cmd == "logout":
-        subprocess.run(["security", "delete-generic-password", *keychain()], check=True, stdout=subprocess.DEVNULL)
-        print("Key deleted from this Mac. Revoke it in Plane too: Profile Settings > Personal Access Tokens.")
+        delete_key()
+        print("Key deleted from this computer. Revoke it in Plane too: Profile Settings > Personal Access Tokens.")
     elif a.cmd == "projects":
         for p in every(f"/api/v1/workspaces/{workspace()}/projects/"): print(f"{p['identifier']:<12} {p['name']}")
     elif a.cmd == "states":
@@ -190,6 +257,7 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="replace")  # an old Windows console cannot show every character
     try:
         main()
     except subprocess.CalledProcessError as error:
